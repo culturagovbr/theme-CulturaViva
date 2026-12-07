@@ -75,7 +75,7 @@ $this->import('
         </p>
 
         <p>
-            <?= i::__('A análise das inscrições é realizada de forma voluntária pelos integrantes da Comissão, que contribuem para o processo de reconhecimento e certificação dos Pontos e Pontões de Cultura em todo o país.') ?>
+            <?= i::__('O Ministério da Cultura reconhece e agradece o trabalho voluntário dos integrantes da Comissão de Certificação Simplificada, de relevante interesse público, que fortalece a gestão compartilhada e a participação social na Política Nacional Cultura Viva.') ?>
         </p>
 
         <mc-accordion>
