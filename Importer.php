@@ -16,6 +16,7 @@ use MapasCulturais\Entities\RegistrationFileConfiguration;
 use MapasCulturais\Entities\User;
 use MapasCulturais\Utils;
 use Monolog\Handler\Curl\Util;
+use PhpOffice\PhpSpreadsheet\Cell\Coordinate;
 use PhpOffice\PhpSpreadsheet\IOFactory;
 use PhpOffice\PhpSpreadsheet\Worksheet\Worksheet;
 use Respect\Validation\Validator as v;
@@ -46,6 +47,8 @@ use Respect\Validation\Validator as v;
  * 
  */
 class Importer {
+    /** Tamanho, descompactado, a partir do qual o XML da aba passa pela limpeza de linhas vazias. */
+    const EMPTY_ROWS_CLEANUP_MIN_BYTES = 5 * 1024 * 1024;
 
     public static Registration $registration;
 
@@ -136,11 +139,190 @@ class Importer {
      * @return Worksheet
      */
     static function getSheet(RegistrationFile $registration_file): Worksheet {
-        $path = $registration_file->getPath();
-        $spreadsheet = IOFactory::load($path);
-        $sheet = $spreadsheet->getActiveSheet();
+        return self::loadSheet($registration_file->getPath());
+    }
 
-        return $sheet;
+    /**
+     * Abre a aba ativa da planilha só com as células que têm conteúdo.
+     * Lê de uma cópia sem as linhas vazias quando há; em qualquer falha nela, lê o arquivo original.
+     */
+    static function loadSheet(string $path): Worksheet {
+        $reader = IOFactory::createReaderForFile($path);
+        $reader->setReadEmptyCells(false);
+        if (method_exists($reader, 'setIgnoreRowsWithNoCells')) {
+            $reader->setIgnoreRowsWithNoCells(true);
+        }
+
+        $clean_path = self::copyWithoutEmptyRows($path);
+        if ($clean_path !== null) {
+            try {
+                return $reader->load($clean_path)->getActiveSheet();
+            } catch (\Throwable $e) {
+                self::logSpreadsheetWarning("PNAB: falha ao ler a cópia sem linhas vazias de {$path}: {$e->getMessage()}");
+            } finally {
+                @unlink($clean_path);
+            }
+        }
+
+        return $reader->load($path)->getActiveSheet();
+    }
+
+    /**
+     * Grava uma cópia temporária do .xlsx sem as linhas vazias (sem células) das abas maiores que
+     * EMPTY_ROWS_CLEANUP_MIN_BYTES, lendo o XML em partes. Retorna o caminho da cópia, ou null quando
+     * não há aba a limpar ou a cópia falha.
+     */
+    static function copyWithoutEmptyRows(string $path): ?string {
+        if (!class_exists(\ZipArchive::class)) {
+            return null;
+        }
+
+        $source = new \ZipArchive();
+        if ($source->open($path) !== true) {
+            return null;
+        }
+
+        $sheet_names = [];
+        for ($index = 0; $index < $source->numFiles; $index++) {
+            $stat = $source->statIndex($index);
+            if ($stat && preg_match('#^xl/worksheets/[^/]+\.xml$#', $stat['name']) && $stat['size'] > self::EMPTY_ROWS_CLEANUP_MIN_BYTES) {
+                $sheet_names[] = $stat['name'];
+            }
+        }
+
+        if ($sheet_names === []) {
+            $source->close();
+            return null;
+        }
+
+        $copy_path = null;
+        $copy = null;
+        $xml_paths = [];
+
+        try {
+            $copy_path = tempnam(sys_get_temp_dir(), 'pnab_xlsx_');
+            if ($copy_path === false || !copy($path, $copy_path)) {
+                throw new \RuntimeException('não foi possível criar a cópia temporária');
+            }
+
+            $copy = new \ZipArchive();
+            if ($copy->open($copy_path) !== true) {
+                $copy = null;
+                throw new \RuntimeException('não foi possível abrir a cópia temporária');
+            }
+
+            foreach ($sheet_names as $sheet_name) {
+                $xml_path = tempnam(sys_get_temp_dir(), 'pnab_xml_');
+                if ($xml_path === false) {
+                    throw new \RuntimeException('não foi possível criar o XML temporário');
+                }
+                $xml_paths[] = $xml_path;
+
+                self::writeXmlWithoutEmptyRows($source, $sheet_name, $xml_path);
+
+                if (!$copy->addFile($xml_path, $sheet_name)) {
+                    throw new \RuntimeException("não foi possível substituir {$sheet_name}");
+                }
+            }
+
+            $closed = $copy->close();
+            $copy = null;
+            if (!$closed) {
+                throw new \RuntimeException('não foi possível gravar a cópia temporária');
+            }
+
+            return $copy_path;
+        } catch (\Throwable $e) {
+            if ($copy !== null) {
+                $copy->unchangeAll();
+                @$copy->close();
+            }
+            if (is_string($copy_path)) {
+                @unlink($copy_path);
+            }
+            self::logSpreadsheetWarning("PNAB: cópia sem linhas vazias de {$path} não gerada: {$e->getMessage()}");
+
+            return null;
+        } finally {
+            $source->close();
+            foreach ($xml_paths as $xml_path) {
+                @unlink($xml_path);
+            }
+        }
+    }
+
+    /**
+     * Grava o XML da aba sem os elementos <row> vazios, lendo em blocos cortados no último '>'.
+     */
+    private static function writeXmlWithoutEmptyRows(\ZipArchive $source, string $sheet_name, string $xml_path): void {
+        $input = $source->getStream($sheet_name);
+        if ($input === false) {
+            throw new \RuntimeException("não foi possível ler {$sheet_name}");
+        }
+
+        $output = fopen($xml_path, 'wb');
+        if ($output === false) {
+            fclose($input);
+            throw new \RuntimeException('não foi possível gravar o XML temporário');
+        }
+
+        try {
+            $buffer = '';
+            while (!feof($input)) {
+                $chunk = fread($input, 1048576);
+                if ($chunk === false) {
+                    throw new \RuntimeException("falha na leitura de {$sheet_name}");
+                }
+                $buffer .= $chunk;
+
+                $cut = strrpos($buffer, '>');
+                if ($cut === false) {
+                    continue;
+                }
+
+                self::writeOrFail($output, self::removeEmptyRowElements(substr($buffer, 0, $cut + 1)));
+                $buffer = substr($buffer, $cut + 1);
+            }
+
+            self::writeOrFail($output, $buffer);
+        } finally {
+            fclose($input);
+            fclose($output);
+        }
+    }
+
+    /**
+     * Remove os elementos <row> sem conteúdo (`<row .../>` e `<row ...></row>`), com ou sem prefixo de namespace.
+     */
+    static function removeEmptyRowElements(string $xml): string {
+        $result = preg_replace(
+            '#<(?:[A-Za-z_][\w.-]*:)?row(?=[\s/>])[^>]*/>|<((?:[A-Za-z_][\w.-]*:)?row)(?=[\s>])[^>]*(?<!/)>\s*</\1>#',
+            '',
+            $xml
+        );
+
+        if ($result === null) {
+            throw new \RuntimeException('falha ao remover as linhas vazias: ' . preg_last_error_msg());
+        }
+
+        return $result;
+    }
+
+    /** @param resource $output */
+    private static function writeOrFail($output, string $data): void {
+        if ($data !== '' && fwrite($output, $data) !== strlen($data)) {
+            throw new \RuntimeException('falha ao gravar o XML temporário');
+        }
+    }
+
+    private static function logSpreadsheetWarning(string $message): void {
+        try {
+            if (class_exists(App::class, false)) {
+                App::i()->log->warning($message);
+            }
+        } catch (\Throwable $e) {
+            error_log($message);
+        }
     }
 
     /** 
@@ -360,9 +542,11 @@ class Importer {
                 return [$field_file_id => $headerErrors];
             }
 
-            $highestColumn = strtoupper((string) $sheet->getHighestColumn());
-            if ($highestColumn !== 'M') {
-                $extraHeaderCells = $sheet->rangeToArray('N1:XFD1', null, true, true, true)[1] ?? [];
+            // Limites pela última célula com conteúdo, não pela última linha ou coluna formatada.
+            $highestColumn = strtoupper((string) $sheet->getHighestDataColumn());
+            $hasExtraColumns = Coordinate::columnIndexFromString($highestColumn) > Coordinate::columnIndexFromString('M');
+            if ($hasExtraColumns) {
+                $extraHeaderCells = $sheet->rangeToArray("N1:{$highestColumn}1", null, true, true, true)[1] ?? [];
                 $hasExtraHeaderData = (bool) array_filter($extraHeaderCells, static function ($value) {
                     return trim((string) $value) !== '';
                 });
@@ -372,13 +556,13 @@ class Importer {
                 }
             }
 
-            $highestRow = (int) $sheet->getHighestRow();
+            $highestRow = (int) $sheet->getHighestDataRow();
             if ($highestRow < 2) {
                 return [$field_file_id => [i::__('A planilha deve conter pelo menos uma linha de dados.')]];
             }
 
-            if ($highestColumn !== 'M') {
-                $extraDataRows = $sheet->rangeToArray("N2:XFD{$highestRow}", null, true, true, true);
+            if ($hasExtraColumns) {
+                $extraDataRows = $sheet->rangeToArray("N2:{$highestColumn}{$highestRow}", null, true, true, true);
                 $hasExtraData = false;
                 foreach ($extraDataRows as $extraRow) {
                     if ((bool) array_filter($extraRow, static function ($value) {
@@ -1183,7 +1367,7 @@ class Importer {
 
         $sheet      = self::getSheet($file);
         $header     = $sheet->rangeToArray("A1:" . $sheet->getHighestColumn() . "1", null, true, true, true)[1];
-        $data_range = $sheet->rangeToArray("A2:" . $sheet->getHighestColumn() . $sheet->getHighestRow(), null, true, true, true);
+        $data_range = $sheet->rangeToArray("A2:" . $sheet->getHighestColumn() . $sheet->getHighestDataRow(), null, true, true, true);
         $data_range = self::filterPnabRowsWithAnyCell($data_range);
         $data_range = array_values($data_range);
 
