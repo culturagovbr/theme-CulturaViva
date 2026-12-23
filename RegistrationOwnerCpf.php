@@ -17,11 +17,7 @@ final class RegistrationOwnerCpf
      */
     public static function fixFromOwner(Registration $registration, string $field_name): bool
     {
-        $registration->opportunity->registerRegistrationMetadata();
-
-        $registration_cpf = (string) $registration->$field_name;
-
-        if ($registration_cpf === '' || v::cpf()->validate($registration_cpf)) {
+        if (!self::isInvalid($registration, $field_name)) {
             return true;
         }
 
@@ -38,5 +34,22 @@ final class RegistrationOwnerCpf
         $registration->$field_name = $owner_cpf;
 
         return true;
+    }
+
+    /** Diz se a inscrição tem um CPF preenchido e inválido. */
+    public static function isInvalid(Registration $registration, string $field_name): bool
+    {
+        $registration->opportunity->registerRegistrationMetadata();
+
+        $registration_cpf = (string) $registration->$field_name;
+
+        return $registration_cpf !== '' && !v::cpf()->validate($registration_cpf);
+    }
+
+    /** Diz se o responsável pode corrigir na tela o CPF inválido da inscrição. */
+    public static function canBeCorrected(Registration $registration, string $field_name): bool
+    {
+        return in_array($field_name, $registration->editableFields ?: [], true)
+            && self::isInvalid($registration, $field_name);
     }
 }

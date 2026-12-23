@@ -119,7 +119,11 @@ class Theme extends \MapasCulturais\Themes\BaseV2\Theme
                             $this->jsObject['EntitiesDescription']['registration'][$field]['readonly'] = true;
                         }
                     }
-                   
+
+                    // Libera na tela o CPF inválido do responsável quando o campo está editável.
+                    if($rfc && $rfc->fieldType === 'agent-owner-field' && ($rfc->config['entityField'] ?? null) === 'cpf' && RegistrationOwnerCpf::canBeCorrected($entity, $field)) {
+                        $this->jsObject['EntitiesDescription']['agent']['cpf']['readonly'] = false;
+                    }
                 }
             });
         },10000);

@@ -301,4 +301,38 @@ class RegistrationOwnerCpfIntegrationTest extends TestCase
         $this->assertNotContains($fixture['field'], $editable);
         $this->assertSame(self::CPF_OUTRO, $this->registrationCpf($fixture['id'], $fixture['field']));
     }
+
+    function testCpfInvalidoLiberadoPodeSerCorrigidoNaTela(): void
+    {
+        $fixture = $this->fixture();
+        $this->setRegistrationCpf($fixture['id'], $fixture['field'], self::CNPJ);
+        $this->setOwnerCpf($fixture['owner_id'], null);
+        $this->atualizarCadastro($fixture);
+
+        $this->assertTrue(RegistrationOwnerCpf::canBeCorrected($this->registration($fixture), $fixture['field']));
+    }
+
+    function testCpfValidoContinuaTravadoNaTela(): void
+    {
+        $fixture = $this->fixture();
+        $this->setRegistrationCpf($fixture['id'], $fixture['field'], self::CPF_OUTRO);
+        $this->setOwnerCpf($fixture['owner_id'], self::CPF_PERFIL);
+        $this->atualizarCadastro($fixture);
+
+        $registration = $this->registration($fixture);
+        $registration->editableFields = [...$registration->editableFields, $fixture['field']];
+
+        $this->assertFalse(RegistrationOwnerCpf::canBeCorrected($registration, $fixture['field']));
+    }
+
+    function testCpfInvalidoForaDosCamposEditaveisContinuaTravadoNaTela(): void
+    {
+        $fixture = $this->fixture();
+        $this->setRegistrationCpf($fixture['id'], $fixture['field'], self::CNPJ);
+
+        $registration = $this->registration($fixture);
+        $registration->editableFields = [];
+
+        $this->assertFalse(RegistrationOwnerCpf::canBeCorrected($registration, $fixture['field']));
+    }
 }
