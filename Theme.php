@@ -119,7 +119,11 @@ class Theme extends \MapasCulturais\Themes\BaseV2\Theme
                             $this->jsObject['EntitiesDescription']['registration'][$field]['readonly'] = true;
                         }
                     }
-                   
+
+                    // Libera na tela o CPF inválido do responsável quando o campo está editável.
+                    if($rfc && $rfc->fieldType === 'agent-owner-field' && ($rfc->config['entityField'] ?? null) === 'cpf' && RegistrationOwnerCpf::canBeCorrected($entity, $field)) {
+                        $this->jsObject['EntitiesDescription']['agent']['cpf']['readonly'] = false;
+                    }
                 }
             });
         },10000);
@@ -1223,6 +1227,8 @@ class Theme extends \MapasCulturais\Themes\BaseV2\Theme
                 ");
                 $cpf_field_name = 'field_'.$cpf_field[0]['id'];
 
+                $valid_registration_cpf = RegistrationOwnerCpf::fixFromOwner($registration, $cpf_field_name);
+
                 $registration_field_configuration = $registration->opportunity->registrationFieldConfigurations;
                 $registration_file_configuration = $registration->opportunity->registrationFileConfigurations;
 
@@ -1244,7 +1250,11 @@ class Theme extends \MapasCulturais\Themes\BaseV2\Theme
 
                 if ($registration->relatedAgents['coletivo'][0]->cnpj) {
                     $locked_fields[] = 'cnpj';
-                    $blocked_fields[] = $cpf_field_name;
+
+                    // Mantém editável o CPF do responsável enquanto ele for inválido.
+                    if ($valid_registration_cpf) {
+                        $blocked_fields[] = $cpf_field_name;
+                    }
                 }
 
                 $editableFields = [];
